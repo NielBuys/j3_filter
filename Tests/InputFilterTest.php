@@ -1967,4 +1967,160 @@ class InputFilterTest extends TestCase
 
 		$this->assertEquals($expected, $filter->clean($object));
 	}
+
+	/**
+	 * Data provider for attribute values that browsers reconstruct into a `javascript:` URL.
+	 *
+	 * @return  array
+	 */
+	public static function dangerousAttributeValues()
+	{
+		return array(
+			'plain javascript scheme'              => array('javascript:alert(1)'),
+			'literal tab'                          => array("java\tscript:alert(1)"),
+			'literal newline'                      => array("java\nscript:alert(1)"),
+			'decimal LF, terminated'               => array('java&#10;script:alert(1)'),
+			'decimal LF, unterminated'             => array('java&#10script:alert(1)'),
+			'decimal LF, zero padded'              => array('java&#000010;script:alert(1)'),
+			'decimal LF, zero padded unterminated' => array('java&#000010script:alert(1)'),
+			'hex LF, terminated'                   => array('java&#xA;script:alert(1)'),
+			'hex LF, unterminated'                 => array('java&#x0Ascript:alert(1)'),
+			'upper case hex LF, unterminated'      => array('java&#X0Ascript:alert(1)'),
+			'decimal CR, unterminated'             => array('java&#13script:alert(1)'),
+			'decimal tab, unterminated'            => array('java&#09script:alert(1)'),
+			'unterminated colon'                   => array('javascript&#58alert(1)'),
+			'unterminated hex letters'             => array('&#x6a&#x61&#x76&#x61script:alert(1)'),
+			'HTML5 named entity &NewLine;'         => array('java&NewLine;script:alert(1)'),
+			'HTML5 named entity &Tab;'             => array('java&Tab;script:alert(1)'),
+			'HTML5 named entity, mixed case value' => array('JaVa&NewLine;ScRiPt:alert(1)'),
+			'vbscript with &NewLine;'              => array('vb&NewLine;script:alert(1)'),
+			'livescript with decimal LF'           => array('live&#10;script:alert(1)'),
+			'html data uri'                        => array('data:text/html;base64,PHNjcmlwdD5hbGVydCgxKTwvc2NyaXB0Pg=='),
+			'html data uri with tab'               => array("data:text/\thtml;base64,PHNjcmlwdD5hbGVydCgxKTwvc2NyaXB0Pg=="),
+		);
+	}
+
+	/**
+	 * Values that browsers decode back into a dangerous scheme must be reported by checkAttribute().
+	 *
+	 * @param   string  $value  The attribute value to check.
+	 *
+	 * @return  void
+	 *
+	 * @dataProvider dangerousAttributeValues
+	 */
+	public function testCheckAttributeDetectsDecodedSchemes($value)
+	{
+		$this->assertTrue(
+			InputFilter::checkAttribute(array('href', $value)),
+			'checkAttribute() must flag a value a browser decodes into a dangerous scheme'
+		);
+	}
+
+	/**
+	 * Data provider for attribute values that must not be treated as dangerous.
+	 *
+	 * @return  array
+	 */
+	public static function harmlessAttributeValues()
+	{
+		return array(
+			'absolute url with entity'  => array('https://example.com/a?b=1&amp;c=2'),
+			'absolute url with raw amp' => array('https://example.com/a?b=1&c=2'),
+			'relative path'             => array('/images/sample-document.pdf'),
+			'parent path'               => array('../index.html'),
+			'anchor'                    => array('#anchor'),
+			'mailto'                    => array('mailto:sam@example.com'),
+			'tel'                       => array('tel:+4912345678'),
+			'base64 image data uri'     => array('data:image/png;base64,iVBORw0KGgo='),
+			'multibyte text'            => array('Grüße &amp; Küsse'),
+			'astral plane numeric ref'  => array('java&#x1F600;script-emoji.png'),
+			'non-ASCII unterminated ref' => array('java&#200script-file.png'),
+			'word javascript in text'   => array('read-more-about-javascript.html'),
+		);
+	}
+
+	/**
+	 * Harmless values must not be flagged by checkAttribute().
+	 *
+	 * @param   string  $value  The attribute value to check.
+	 *
+	 * @return  void
+	 *
+	 * @dataProvider harmlessAttributeValues
+	 */
+	public function testCheckAttributeAllowsHarmlessValues($value)
+	{
+		$this->assertFalse(
+			InputFilter::checkAttribute(array('href', $value)),
+			'checkAttribute() must not flag a harmless attribute value'
+		);
+	}
+
+	/**
+	 * The `expression` check must stay limited to the style attribute.
+	 *
+	 * @return  void
+	 */
+	public function testCheckAttributeOnlyFlagsExpressionOnStyleAttribute()
+	{
+		$this->assertTrue(
+			InputFilter::checkAttribute(array('style', 'width:expression(alert(1))')),
+			'A CSS expression in a style attribute must be flagged'
+		);
+
+		$this->assertFalse(
+			InputFilter::checkAttribute(array('title', 'a mathematical expression')),
+			'The word expression outside of a style attribute must not be flagged'
+		);
+	}
+
+	/**
+	 * Data provider for attribute values with encoded or literal whitespace, filtered with the default blacklist.
+	 *
+	 * @return  array
+	 */
+	public static function encodedWhitespaceAttributes()
+	{
+		return array(
+			// cleanAttributes() removes the "&#" of numeric references, which leaves an inert value
+			'numeric line feed'          => array(
+				'<a href="java&#10;script:alert(1)">click</a>',
+				'<a href="java10;script:alert(1)">click</a>',
+			),
+			'hex line feed'              => array(
+				'<a href="java&#xA;script:alert(1)">click</a>',
+				'<a href="javaxA;script:alert(1)">click</a>',
+			),
+			'NewLine entity'             => array('<a href="java&NewLine;script:alert(1)">click</a>', '<a>click</a>'),
+			'NewLine entity in img'      => array('<img src="java&NewLine;script:alert();" />', '<img />'),
+			'Tab entity'                 => array('<a href="java&Tab;script:alert(1)">click</a>', '<a>click</a>'),
+			'newline in attribute value' => array("<span title=\"foo\nbar\"></span>", '<span title="foobar"></span>'),
+			'tab in html data uri'       => array(
+				"<a href=\"data:text/\thtml;base64,PHNjcmlwdD5hbGVydCgxKTwvc2NyaXB0Pg==\">Data link</a>",
+				'<a>Data link</a>',
+			),
+			'carriage return in html data uri' => array(
+				"<a href=\"data:text/\rhtml;base64,PHNjcmlwdD5hbGVydCgxKTwvc2NyaXB0Pg==\">Data link</a>",
+				'<a>Data link</a>',
+			),
+		);
+	}
+
+	/**
+	 * Encoded or literal whitespace inside an attribute value must not hide a dangerous scheme.
+	 *
+	 * @param   string  $data    The input
+	 * @param   string  $expect  The expected result
+	 *
+	 * @return  void
+	 *
+	 * @dataProvider encodedWhitespaceAttributes
+	 */
+	public function testCleanStripsSchemesHiddenByWhitespace($data, $expect)
+	{
+		$filter = new InputFilter(null, null, 1, 1);
+
+		$this->assertSame($expect, $filter->clean($data, 'html'));
+	}
 }

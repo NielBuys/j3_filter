@@ -330,12 +330,14 @@ class InputFilter
 		$decoded = html_entity_decode($attrSubSet[1], $quoteStyle, 'UTF-8');
 
 		// Also decode remaining ASCII numeric character references (like &#1; or &#x0A;) that browsers will decode.
+		// html_entity_decode() only decodes references terminated by a semicolon, but browsers also decode
+		// unterminated ones such as `java&#10script:`, so the semicolon is optional here.
 		// Non-ASCII references are left untouched so the value stays valid UTF-8 for the checks below.
 		$decoded = preg_replace_callback(
-			'/&#(?:x[a-f0-9]+|[0-9]+);/i',
+			'/&#(x[0-9a-f]+|[0-9]+);?/i',
 			function ($matches)
 			{
-				$char = substr($matches[0], 2, -1);
+				$char = $matches[1];
 				$code = strtolower(substr($char, 0, 1)) === 'x' ? hexdec(substr($char, 1)) : (int) $char;
 
 				return $code < 0x80 ? \chr($code) : $matches[0];
