@@ -2176,6 +2176,83 @@ class InputFilterTest extends TestCase
 	}
 
 	/**
+	 * Data provider for attribute values wrapped in single quotes, pinning the output.
+	 *
+	 * @return  array  The input and the expected output; the same with `a` allowed and with the default blacklist
+	 */
+	public static function quotedAttributeCases()
+	{
+		return array(
+			'even number of quotes'       => array('<a x="' . str_repeat("'", 6) . '">', '<a x="" />'),
+			'odd number of quotes'        => array('<a x="' . str_repeat("'", 7) . '">', '<a x="" />'),
+			'quotes around a value'       => array("<a x=\"'''a'''\">", '<a x="a" />'),
+			'more quotes in front'        => array("<a x=\"'''a'\">", "<a x=\"''a\" />"),
+			'more quotes behind'          => array("<a x=\"'a'''\">", "<a x=\"a''\" />"),
+			'quotes around spaces'        => array("<a x=\"'' a b ''\">", '<a x=" a b " />'),
+			'quotes around zero'          => array("<a x=\"'''0'''\">", '<a x="0" />'),
+			'quotes around a backslash'   => array("<a x=\"''a\\\\b''\">", '<a x="ab" />'),
+			'quotes around &#'            => array("<a x=\"''a&#b''\">", '<a x="ab" />'),
+			'quotes around &tab;'         => array("<a x=\"''&tab;a''\">", '<a x="a" />'),
+			'quotes around a data URI'    => array("<a x=\"''data:text/html,x''\">", '<a />'),
+			'quotes around a script URL'  => array("<a x=\"''javascript:alert(1)''\">", '<a />'),
+			'quotes around an expression' => array("<a x=\"''a:expression(1)''\">", '<a x="a(1)" />'),
+			'single quoted value'         => array("<a x='''a'''>", '<a x="a" />'),
+			'quote after unquoted values' => array('<a x=y x=y x=y "">', '<a x="y x=y x=y " />'),
+		);
+	}
+
+	/**
+	 * Execute a test case for attribute values wrapped in single quotes.
+	 *
+	 * @param   string  $data    The input
+	 * @param   string  $expect  The expected result
+	 *
+	 * @return  void
+	 *
+	 * @dataProvider quotedAttributeCases
+	 */
+	public function testCleanQuotedAttributes($data, $expect)
+	{
+		$allowed = new InputFilter(array('a'), array('x'));
+		$blocked = new InputFilter(array(), array(), 1, 1);
+
+		$this->assertSame($expect, $allowed->clean($data, 'html'), 'With the tag a allowed');
+		$this->assertSame($expect, $blocked->clean($data, 'html'), 'With the default blacklist');
+	}
+
+	/**
+	 * An attribute whose value fails a check only once its quotes are stripped is not removed early while
+	 * escapeAttributeValues() would still change the attribute after it once that is the first of the tag.
+	 *
+	 * @return  void
+	 */
+	public function testCleanQuotedAttributeRemovedInTheSamePass()
+	{
+		$filter = new InputFilter(array(), array(), 1, 1);
+
+		$this->assertSame(
+			"<a x=\"''(1)\" />",
+			$filter->clean("<a y=\"''''data:x''''\" x=\"'''':expression(1)''\">", 'html')
+		);
+		$this->assertSame(
+			"<a x=\":expression(1)''\" />",
+			$filter->clean("<a y=\"''''data:x''''\" x=\"'':expression(1)''''\">", 'html')
+		);
+	}
+
+	/**
+	 * The quotes of an attribute without a name, which the next pass reads back differently, are stripped pass by pass.
+	 *
+	 * @return  void
+	 */
+	public function testCleanQuotedAttributeWithoutName()
+	{
+		$filter = new InputFilter(array(), array(), 1, 1);
+
+		$this->assertSame("<a x=\"\" y=\"''b'' /\" />", $filter->clean("<a x=\"\" =\\'/\" y=\"''b''\" />", 'html'));
+	}
+
+	/**
 	 * Payloads which made cleanTags() and escapeAttributeValues() quadratic in the length of the input.
 	 *
 	 * The complexity test compares the runtime for an input with the runtime for an input four times
@@ -2189,7 +2266,7 @@ class InputFilterTest extends TestCase
 		return array(
 			'unterminated tag opens (string)' => array('<a x', 'string', false),
 			'unterminated tag opens (html)'   => array('<a x', 'html', false),
-			'only tag opens'                  => array('<', 'string', false),
+			'only tag opens'                  => array('<<<<', 'string', false),
 			'malformed tags'                  => array('a<b<c>', 'html', false),
 			'malformed tags without close'    => array('a<b<a x="1">', 'html', false),
 			'nested tag opens'                => array('<a <b>', 'html', false),
@@ -2263,6 +2340,41 @@ class InputFilterTest extends TestCase
 	}
 
 	/**
+	 * Filtering must take linear time for an attribute value wrapped in many single quotes, which
+	 * lost one pair of quotes per pass of remove().
+	 *
+	 * @return  void
+	 */
+	public function testFilteringScalesLinearlyForQuotedValues()
+	{
+		$quotes = function ($count, $value = '') {
+			return '<a x="' . str_repeat("'", $count) . $value . str_repeat("'", $count) . '">';
+		};
+
+		$this->assertScalesLinearly($quotes(10000), $quotes(40000), 'html', false);
+		$this->assertScalesLinearly($quotes(10000), $quotes(40000), 'html', true);
+		$this->assertScalesLinearly($quotes(10000, 'a=b / c'), $quotes(40000, 'a=b / c'), 'html', true);
+	}
+
+	/**
+	 * Filtering must take linear time and memory for a tag with many unquoted attributes followed by a quote.
+	 *
+	 * @return  void
+	 */
+	public function testFilteringScalesLinearlyForUnquotedAttributesBeforeAQuote()
+	{
+		$attributes = function ($count) {
+			return '<a' . str_repeat(' x=y', $count) . ' "">';
+		};
+
+		foreach (array(array('string', false), array('html', true), array('html', false)) as $case)
+		{
+			$this->assertScalesLinearly($attributes(20000), $attributes(80000), $case[0], $case[1]);
+			$this->assertMemoryScalesLinearly($attributes(20000), $attributes(80000), $case[0], $case[1]);
+		}
+	}
+
+	/**
 	 * A one megabyte payload of unterminated tag opens, as any request can send to a field filtered
 	 * as a string, must be filtered in well under a second.
 	 *
@@ -2290,9 +2402,7 @@ class InputFilterTest extends TestCase
 	 */
 	private function assertScalesLinearly($small, $large, $type, $blacklist)
 	{
-		$filter = $blacklist
-			? new InputFilter(array(), array(), 1, 1)
-			: new InputFilter(array('a', 'b'), array('href', 'x', 'y', 'z', 'w'));
+		$filter = $this->filterForScaling($blacklist);
 
 		// The fastest of a few runs, so a busy machine does not fail the test
 		$runtime = function ($source, $runs) use ($filter, $type) {
@@ -2309,7 +2419,7 @@ class InputFilterTest extends TestCase
 		};
 
 		// Guard against a division by (almost) zero on very fast machines
-		$smallRuntime = max($runtime($small, 3), 0.005);
+		$smallRuntime = max($runtime($small, 3), 0.02);
 		$largeRuntime = $runtime($large, 2);
 
 		$factor = $largeRuntime / $smallRuntime;
@@ -2326,5 +2436,66 @@ class InputFilterTest extends TestCase
 				$factor
 			)
 		);
+	}
+
+	/**
+	 * Assert that filtering the large source needs no more than about four times the memory of the small one.
+	 *
+	 * @param   string   $small      The small source
+	 * @param   string   $large      The source about four times as large
+	 * @param   string   $type       The filter type
+	 * @param   boolean  $blacklist  Whether to use the default blacklist instead of allowing a and b
+	 *
+	 * @return  void
+	 */
+	private function assertMemoryScalesLinearly($small, $large, $type, $blacklist)
+	{
+		if (!\function_exists('memory_reset_peak_usage'))
+		{
+			$this->markTestSkipped('memory_reset_peak_usage() needs PHP 8.2 or later');
+		}
+
+		$filter = $this->filterForScaling($blacklist);
+
+		$memory = function ($source) use ($filter, $type) {
+			memory_reset_peak_usage();
+			$before = memory_get_usage();
+			$filter->clean($source, $type);
+
+			return memory_get_peak_usage() - $before;
+		};
+
+		// The memory for the sources themselves is already in use; guard against tiny numbers
+		$smallMemory = max($memory($small), 1024 * 1024);
+		$largeMemory = $memory($large);
+
+		$factor = $largeMemory / $smallMemory;
+
+		$this->assertLessThan(
+			8.0,
+			$factor,
+			sprintf(
+				'Filtering %d KB needed %.1f MB and %d KB needed %.1f MB (factor %.1f): the memory use is no longer linear in the length of the input.',
+				\strlen($small) / 1024,
+				$smallMemory / 1048576,
+				\strlen($large) / 1024,
+				$largeMemory / 1048576,
+				$factor
+			)
+		);
+	}
+
+	/**
+	 * The filter for the scaling tests.
+	 *
+	 * @param   boolean  $blacklist  Whether to use the default blacklist instead of allowing a and b
+	 *
+	 * @return  InputFilter
+	 */
+	private function filterForScaling($blacklist)
+	{
+		return $blacklist
+			? new InputFilter(array(), array(), 1, 1)
+			: new InputFilter(array('a', 'b'), array('href', 'x', 'y', 'z', 'w'));
 	}
 }

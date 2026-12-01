@@ -982,6 +982,14 @@ class InputFilter
 	{
 		$newSet = array();
 
+		// Whether an attribute without a name is kept, see the quote stripping below
+		$hasNameless = false;
+
+		// The names and values of the attributes kept, and the indexes (as keys) of those a later pass removes
+		$names    = array();
+		$values   = array();
+		$toRemove = array();
+
 		$count = \count($attrSet);
 
 		// Iterate through attribute pairs
@@ -1071,12 +1079,47 @@ class InputFilter
 				continue;
 			}
 
+			/*
+			 * The value is filtered again on every pass of remove(), and each pass strips one more pair of
+			 * single quotes. Strip them all now where that gives the same final value, so a value with many
+			 * quotes does not need as many passes over the whole source.
+			 *
+			 * This needs the next pass to read the attribute back as the same name and value, which holds
+			 * when it and the attributes in front of it have a name: an attribute without one is read back
+			 * differently and can take in the text of the attributes after it.
+			 *
+			 * If the final value fails the checks above, a later pass removes the attribute. Until then it
+			 * can be the first attribute of the tag, the only one escapeAttributeValues() filters, so it is
+			 * only removed now when that cannot change how the attributes after it are filtered, see below.
+			 */
+			$removeLater = false;
+			$stripped    = $hasNameless || $attrSubSet[0] === '' ? $attrSubSet[1] : $this->stripQuotePairs($attrSubSet[1]);
+
+			if ($stripped !== $attrSubSet[1])
+			{
+				$final = array($attrSubSet[0], $stripped);
+
+				if (!static::checkAttribute($final) && stripos($stripped, 'data:text/html') !== 0)
+				{
+					$attrSubSet[1] = $stripped;
+				}
+				else
+				{
+					$removeLater = true;
+				}
+			}
+
 			// Is our attribute in the user input array?
 			$attrFound = \in_array(strtolower($attrSubSet[0]), $this->attrArray);
 
 			// If the tag is allowed lets keep it
 			if ((!$attrFound && $this->attrMethod) || ($attrFound && !$this->attrMethod))
 			{
+				if ($attrSubSet[0] === '')
+				{
+					$hasNameless = true;
+				}
+
 				// Does the attribute have a value?
 				if (empty($attrSubSet[1]) === false)
 				{
@@ -1093,10 +1136,116 @@ class InputFilter
 					// Leave empty attributes alone
 					$newSet[] = $attrSubSet[0] . '=""';
 				}
+
+				$names[]  = $attrSubSet[0];
+				$values[] = $attrSubSet[1];
+
+				if ($removeLater)
+				{
+					$toRemove[\count($newSet) - 1] = true;
+				}
 			}
 		}
 
+		/*
+		 * Remove the attributes a later pass would remove where all attributes after them have a name and
+		 * only lose quotes in later passes: escapeAttributeValues() does not change those, whichever
+		 * attribute is the first.
+		 */
+		if ($toRemove)
+		{
+			$laterOnlyLoseQuotes = true;
+
+			for ($index = \count($newSet) - 1; $index >= 0; $index--)
+			{
+				if ($laterOnlyLoseQuotes && isset($toRemove[$index]))
+				{
+					unset($newSet[$index]);
+
+					continue;
+				}
+
+				// An attribute without a name is read back differently, see above
+				$laterOnlyLoseQuotes = $laterOnlyLoseQuotes && $names[$index] !== '' && $this->onlyLosesQuotes($values[$index]);
+			}
+
+			$newSet = array_values($newSet);
+		}
+
 		return $newSet;
+	}
+
+	/**
+	 * Strip all pairs of single quotes around an attribute value, as later passes of cleanAttributes() would.
+	 *
+	 * cleanAttributes() outputs the value as `name="value"` and strips one pair of single quotes per pass.
+	 * When onlyLosesQuotes() holds for the value, that is all the later passes do to it.
+	 *
+	 * @param   string  $value  The attribute value after one pass of cleanAttributes()
+	 *
+	 * @return  string  The value after the later passes, or the value itself if they may change it otherwise
+	 *
+	 * @since   1.4.10
+	 */
+	private function stripQuotePairs($value)
+	{
+		$length = \strlen($value);
+
+		if ($length === 0 || $value[0] !== "'" || $value[$length - 1] !== "'" || !$this->onlyLosesQuotes($value))
+		{
+			return $value;
+		}
+
+		$leading = strspn($value, "'");
+
+		// A value of quotes only loses two per pass, and a single one at the end
+		if ($leading === $length)
+		{
+			return '';
+		}
+
+		$trailing = $length - \strlen(rtrim($value, "'"));
+		$pairs    = min($leading, $trailing);
+
+		return substr($value, $pairs, $length - 2 * $pairs);
+	}
+
+	/**
+	 * Whether later passes of remove() can only strip pairs of single quotes from an attribute value.
+	 *
+	 * True when the value, output as `name="value"`, contains none of the characters and strings checked
+	 * below: the steps of escapeAttributeValues() and cleanAttributes() then remove or escape things that
+	 * are not in the value, stripping quotes from the ends cannot create one of them, and the value is
+	 * trimmed while still in double quotes. A dangerous value stays dangerous when quotes are stripped
+	 * from its ends, except for the checks on how it starts, which only the final value can fail.
+	 *
+	 * @param   string  $value  The attribute value after one pass of cleanAttributes()
+	 *
+	 * @return  boolean
+	 *
+	 * @since   1.4.10
+	 */
+	private function onlyLosesQuotes($value)
+	{
+		// Characters escaped, stripped or unslashed by escapeAttributeValues() and cleanAttributes()
+		if (strpbrk($value, "\\\"<>\t\n\r") !== false || strpos($value, '&#') !== false)
+		{
+			return false;
+		}
+
+		foreach ($this->blockedChars as $blockedChar)
+		{
+			if (stripos($value, $blockedChar) !== false)
+			{
+				return false;
+			}
+		}
+
+		/*
+		 * escapeAttributeValues() also calls stripCssExpressions(). Stripping quotes from the ends does not
+		 * change what it finds: the quotes stripped are never part of a comment or of ":expression".
+		 */
+		return $this->stripCssExpressions($value) === $value;
 	}
 
 	/**
