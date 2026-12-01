@@ -418,33 +418,94 @@ class InputFilter
 		// First, pre-process this for illegal characters inside attribute values
 		$source = $this->escapeAttributeValues($source);
 
-		// In the beginning we don't really have a tag, so everything is postTag
-		$preTag       = null;
-		$postTag      = $source;
-		$currentSpace = false;
+		/*
+		 * The source is walked with an offset instead of repeatedly cutting off the processed part,
+		 * which would copy the remainder on every iteration and make this method quadratic in the
+		 * length of its input. $offset marks the start of the not yet processed remainder.
+		 */
+		$sourceLength = \strlen($source);
+		$offset       = 0;
 
-		// Setting to null to deal with undefined variables
-		$attr = '';
+		// In the beginning we don't really have a tag, so everything is postTag
+		$preTag = null;
+
+		/*
+		 * Caches for the forward scans below. The offsets only ever move forward, so the position of
+		 * the next occurrence is remembered instead of scanning the rest of the source again on
+		 * every iteration.
+		 */
+		$ltCache = array();
+		$gtCache = array();
+
+		// Index of the closing tags in the source, built when the first allowed open tag needs it
+		$closingTags = null;
 
 		// Is there a tag? If so it will certainly start with a '<'.
-		$tagOpenStart = strpos($source, '<');
+		$tagOpenStart = $this->findCached($source, '<', 0, $ltCache);
 
 		while ($tagOpenStart !== false)
 		{
 			// Get some information about the tag we are processing
-			$preTag .= substr($postTag, 0, $tagOpenStart);
-			$postTag     = substr($postTag, $tagOpenStart);
-			$fromTagOpen = substr($postTag, 1);
-			$tagOpenEnd  = strpos($fromTagOpen, '>');
+			$preTag .= substr($source, $offset, $tagOpenStart);
+			$offset += $tagOpenStart;
 
-			// Check for mal-formed tag where we have a second '<' before the first '>'
-			$nextOpenTag = (strlen($postTag) > $tagOpenStart) ? strpos($postTag, '<', $tagOpenStart + 1) : false;
+			// The remainder now starts with the '<' at $offset; the closing '>' is searched for after it
+			$tagOpenEnd = $this->findCached($source, '>', $offset + 1, $gtCache);
+
+			/*
+			 * Check for mal-formed tag where we have a second '<' before the first '>'.
+			 * Like the positions below, $nextOpenTag is relative to $offset. The search starts
+			 * $tagOpenStart + 1 bytes after the '<', where $tagOpenStart is still the distance
+			 * this tag was found at.
+			 */
+			$nextOpenTag = (($sourceLength - $offset) > $tagOpenStart)
+				? $this->findFrom($source, '<', $offset + $tagOpenStart + 1)
+				: false;
+
+			if ($nextOpenTag !== false)
+			{
+				$nextOpenTag += $tagOpenStart + 1;
+			}
 
 			if (($nextOpenTag !== false) && ($nextOpenTag < $tagOpenEnd))
 			{
-				// At this point we have a mal-formed tag -- remove the offending open
-				$postTag      = substr($postTag, 0, $tagOpenStart) . substr($postTag, $tagOpenStart + 1);
-				$tagOpenStart = strpos($postTag, '<');
+				/*
+				 * At this point we have a mal-formed tag -- remove the offending open, the byte
+				 * $tagOpenStart bytes into the remainder.
+				 */
+				if ($tagOpenStart > 0)
+				{
+					/*
+					 * Drop that byte by moving the bytes in front of it one position to the right.
+					 * The moved bytes were just skipped over to reach this tag, so the total work
+					 * stays linear.
+					 */
+					for ($i = $offset + $tagOpenStart; $i > $offset; $i--)
+					{
+						$source[$i] = $source[$i - 1];
+					}
+
+					/*
+					 * The '>' cache stays valid: the first '>' lies behind the nested '<', so neither
+					 * the moved bytes nor the dropped one is a '>'.
+					 *
+					 * The closing tag index stays valid too. The next iteration drops the '<' now at
+					 * $offset + 1, and every tag processed after that starts at or after the nested '<'
+					 * found behind the changed bytes: a tag cannot contain a '<', and its '>' cannot come
+					 * before the first '>', which lies behind that nested '<'. So every later closing tag
+					 * search starts behind the changed bytes, where the source is unchanged.
+					 */
+					$offset++;
+
+					// The '<' of this tag now sits at the new offset
+					$ltCache      = array('from' => $offset, 'pos' => $offset);
+					$tagOpenStart = 0;
+
+					continue;
+				}
+
+				$offset++;
+				$tagOpenStart = $this->findCached($source, '<', $offset, $ltCache);
 
 				continue;
 			}
@@ -452,31 +513,37 @@ class InputFilter
 			// Let's catch any non-terminated tags and skip over them
 			if ($tagOpenEnd === false)
 			{
-				$postTag      = substr($postTag, $tagOpenStart + 1);
-				$tagOpenStart = strpos($postTag, '<');
+				$offset       = min($sourceLength, $offset + $tagOpenStart + 1);
+				$tagOpenStart = $this->findCached($source, '<', $offset, $ltCache);
 
 				continue;
 			}
 
 			// Do we have a nested tag?
-			$tagOpenNested = strpos($fromTagOpen, '<');
+			$tagOpenNested = $this->findCached($source, '<', $offset + 1, $ltCache);
 
 			if (($tagOpenNested !== false) && ($tagOpenNested < $tagOpenEnd))
 			{
-				$preTag       .= substr($postTag, 1, $tagOpenNested);
-				$postTag      = substr($postTag, ($tagOpenNested + 1));
-				$tagOpenStart = strpos($postTag, '<');
+				$preTag       .= substr($source, $offset + 1, $tagOpenNested);
+				$offset       += $tagOpenNested + 1;
+				$tagOpenStart = $this->findCached($source, '<', $offset, $ltCache);
 
 				continue;
 			}
 
 			// Let's get some information about our tag and setup attribute pairs
-			$tagOpenNested = (strpos($fromTagOpen, '<') + $tagOpenStart + 1);
-			$currentTag    = substr($fromTagOpen, 0, $tagOpenEnd);
-			$tagLength     = strlen($currentTag);
-			$tagLeft       = $currentTag;
+			$currentTag    = substr($source, $offset + 1, $tagOpenEnd);
+			$tagLength     = \strlen($currentTag);
+			$tagLeftOffset = 0;
 			$attrSet       = array();
-			$currentSpace  = strpos($tagLeft, ' ');
+			$currentSpace  = $this->findFrom($currentTag, ' ', 0);
+
+			// Caches for the forward scans of the attribute loop below, see the caches for the source above
+			$eqCache    = array();
+			$spaceCache = array();
+			$quoteCache = array();
+			$slashCache = array();
+			$pregCache  = null;
 
 			// Are we an open tag or a close tag?
 			if (substr($currentTag, 0, 1) === '/')
@@ -502,8 +569,8 @@ class InputFilter
 				|| (!$tagName)
 				|| ((\in_array(strtolower($tagName), $this->tagBlacklist)) && ($this->xssAuto)))
 			{
-				$postTag      = substr($postTag, ($tagLength + 2));
-				$tagOpenStart = strpos($postTag, '<');
+				$offset       = min($sourceLength, $offset + $tagLength + 2);
+				$tagOpenStart = $this->findCached($source, '<', $offset, $ltCache);
 
 				// Strip tag
 				continue;
@@ -512,40 +579,63 @@ class InputFilter
 			/*
 			 * Time to grab any attributes from the tag... need this section in
 			 * case attributes have spaces in the values.
+			 *
+			 * $fromSpace is the offset within $currentTag where the rest of the tag after the
+			 * current space starts. Positions such as $nextEqual are relative to $fromSpace.
 			 */
 			while ($currentSpace !== false)
 			{
 				$attr        = '';
-				$fromSpace   = substr($tagLeft, ($currentSpace + 1));
-				$nextEqual   = strpos($fromSpace, '=');
-				$nextSpace   = strpos($fromSpace, ' ');
-				$openQuotes  = strpos($fromSpace, '"');
-				$closeQuotes = strpos(substr($fromSpace, ($openQuotes + 1)), '"') + $openQuotes + 1;
+				$fromSpace   = $tagLeftOffset + $currentSpace + 1;
+				$nextEqual   = $this->findCached($currentTag, '=', $fromSpace, $eqCache);
+				$nextSpace   = $this->findCached($currentTag, ' ', $fromSpace, $spaceCache);
+				$openQuotes  = $this->findCached($currentTag, '"', $fromSpace, $quoteCache);
+				$closeQuotes = (int) $this->findCached($currentTag, '"', $fromSpace + (int) $openQuotes + 1, $quoteCache)
+					+ (int) $openQuotes + 1;
 
-				$startAtt         = '';
-				$startAttPosition = 0;
-
-				// Find position of equal and open quotes ignoring
-				if (preg_match('#\s*=\s*\"#', $fromSpace, $matches, \PREG_OFFSET_CAPTURE))
+				/*
+				 * Find position of equal and open quotes ignoring. The first match is cached as well:
+				 * $fromSpace only moves forward, so a match found from an earlier offset which starts
+				 * at or after $fromSpace is still the first one.
+				 */
+				if ($pregCache === null
+					|| $pregCache['from'] > $fromSpace
+					|| ($pregCache['pos'] !== false && $pregCache['pos'] < $fromSpace))
 				{
-					$stringBeforeAttr = substr($fromSpace, 0, $matches[0][1]);
-					$startAttPosition = strlen($stringBeforeAttr);
-					$startAtt         = $matches[0][0];
-					$closeQuotePos    = strpos(
-						substr($fromSpace, ($startAttPosition + strlen($startAtt))), '"'
-					);
-					$closeQuotes = $closeQuotePos + $startAttPosition + strlen($startAtt);
-					$nextEqual   = $startAttPosition + strpos($startAtt, '=');
-					$openQuotes  = $startAttPosition + strpos($startAtt, '"');
-					$nextSpace   = strpos(substr($fromSpace, $closeQuotes), ' ') + $closeQuotes;
+					if ($fromSpace <= $tagLength
+						&& preg_match('#\s*=\s*\"#', $currentTag, $matches, \PREG_OFFSET_CAPTURE, $fromSpace))
+					{
+						$pregCache = array('from' => $fromSpace, 'pos' => $matches[0][1], 'text' => $matches[0][0]);
+					}
+					else
+					{
+						$pregCache = array('from' => $fromSpace, 'pos' => false, 'text' => '');
+					}
 				}
 
+				if ($pregCache['pos'] !== false)
+				{
+					$startAttPosition = $pregCache['pos'] - $fromSpace;
+					$startAtt         = $pregCache['text'];
+					$closeQuotePos    = $this->findCached(
+						$currentTag, '"', $fromSpace + $startAttPosition + \strlen($startAtt), $quoteCache
+					);
+					$closeQuotes = (int) $closeQuotePos + $startAttPosition + \strlen($startAtt);
+					$nextEqual   = $startAttPosition + strpos($startAtt, '=');
+					$openQuotes  = $startAttPosition + strpos($startAtt, '"');
+					$nextSpace   = (int) $this->findCached($currentTag, ' ', $fromSpace + $closeQuotes, $spaceCache)
+						+ $closeQuotes;
+				}
+
+				// True when the rest of the tag is a single '/'
+				$isSlashOnly = ($tagLength - $fromSpace === 1) && $currentTag[$fromSpace] === '/';
+
 				// Do we have an attribute to process? [check for equal sign]
-				if ($fromSpace !== '/' && (($nextEqual && $nextSpace && $nextSpace < $nextEqual) || !$nextEqual))
+				if (!$isSlashOnly && (($nextEqual && $nextSpace && $nextSpace < $nextEqual) || !$nextEqual))
 				{
 					if (!$nextEqual)
 					{
-						$attribEnd = strpos($fromSpace, '/') - 1;
+						$attribEnd = (int) $this->findCached($currentTag, '/', $fromSpace, $slashCache) - 1;
 					}
 					else
 					{
@@ -555,47 +645,48 @@ class InputFilter
 					// If there is an ending, use this, if not, do not worry.
 					if ($attribEnd > 0)
 					{
-						$fromSpace = substr($fromSpace, $attribEnd + 1);
+						$fromSpace   = min($tagLength, $fromSpace + $attribEnd + 1);
+						$isSlashOnly = ($tagLength - $fromSpace === 1) && $currentTag[$fromSpace] === '/';
 					}
 				}
 
-				if (strpos($fromSpace, '=') !== false)
+				if ($this->findCached($currentTag, '=', $fromSpace, $eqCache) !== false)
 				{
 					/*
 					 * If the attribute value is wrapped in quotes we need to grab the substring from the closing quote,
 					 * otherwise grab until the next space.
 					 */
 					if (($openQuotes !== false)
-						&& (strpos(substr($fromSpace, ($openQuotes + 1)), '"') !== false))
+						&& ($this->findCached($currentTag, '"', min($tagLength, $fromSpace + $openQuotes + 1), $quoteCache) !== false))
 					{
-						$attr = substr($fromSpace, 0, ($closeQuotes + 1));
+						$attr = substr($currentTag, $fromSpace, ($closeQuotes + 1));
 					}
 					else
 					{
-						$attr = substr($fromSpace, 0, $nextSpace);
+						$attr = substr($currentTag, $fromSpace, $nextSpace);
 					}
 				}
 				else
 				{
 					// No more equal signs so add any extra text in the tag into the attribute array [eg. checked]
-					if ($fromSpace !== '/')
+					if (!$isSlashOnly)
 					{
-						$attr = substr($fromSpace, 0, $nextSpace);
+						$attr = substr($currentTag, $fromSpace, $nextSpace);
 					}
 				}
 
 				// Last Attribute Pair
-				if (!$attr && $fromSpace !== '/')
+				if (!$attr && !$isSlashOnly)
 				{
-					$attr = $fromSpace;
+					$attr = substr($currentTag, $fromSpace);
 				}
 
 				// Add attribute pair to the attribute array
 				$attrSet[] = $attr;
 
 				// Move search point and continue iteration
-				$tagLeft      = substr($fromSpace, strlen($attr));
-				$currentSpace = strpos($tagLeft, ' ');
+				$tagLeftOffset = min($tagLength, $fromSpace + \strlen($attr));
+				$currentSpace  = $this->findCached($currentTag, ' ', $tagLeftOffset, $spaceCache);
 			}
 
 			// Is our tag in the user input array?
@@ -616,8 +707,19 @@ class InputFilter
 						$preTag .= ' ' . $attrSet[$i];
 					}
 
-					// Reformat single tags to XHTML
-					if (strpos($fromTagOpen, '</' . $tagName))
+					/*
+					 * Reformat single tags to XHTML: is there a closing tag anywhere after the '<'?
+					 * As with strpos() on the rest of the source, one directly after the '<' does not count.
+					 */
+					$needle = '</' . $tagName;
+
+					if ($closingTags === null)
+					{
+						$closingTags = $this->indexClosingTags($source);
+					}
+
+					if (substr($source, $offset + 1, \strlen($needle)) !== $needle
+						&& $this->findLastClosingTag($closingTags, $tagName) > $offset)
 					{
 						$preTag .= '>';
 					}
@@ -634,17 +736,237 @@ class InputFilter
 			}
 
 			// Find next tag's start and continue iteration
-			$postTag      = substr($postTag, ($tagLength + 2));
-			$tagOpenStart = strpos($postTag, '<');
+			$offset       = min($sourceLength, $offset + $tagLength + 2);
+			$tagOpenStart = $this->findCached($source, '<', $offset, $ltCache);
 		}
 
 		// Append any code after the end of tags and return
+		$postTag = substr($source, $offset);
+
 		if ($postTag !== '<')
 		{
 			$preTag .= $postTag;
 		}
 
 		return $preTag;
+	}
+
+	/**
+	 * Build an index of the closing tags in a source for findLastClosingTag().
+	 *
+	 * For every "</" the run of letters and digits after it is recorded with the position of its
+	 * last occurrence. The distinct runs are sorted, so the runs starting with a tag name form a
+	 * consecutive range, and a max segment tree over the positions gives the last occurrence in a
+	 * range. This keeps the lookups cheap for any number of distinct tag names, where searching the
+	 * rest of the source for each name would be quadratic in the length of the input.
+	 *
+	 * @param   string  $source  The source to index
+	 *
+	 * @return  array  The index: the sorted runs, the segment tree and the lookups done so far
+	 *
+	 * @since   1.4.10
+	 */
+	private function indexClosingTags($source)
+	{
+		$last        = array();
+		$lastNewline = array();
+		$position    = strpos($source, '</');
+
+		while ($position !== false)
+		{
+			$length = strspn($source, 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789', $position + 2);
+			$run    = (string) substr($source, $position + 2, $length);
+
+			$last[$run] = $position;
+
+			// A tag name may end with a newline, see findLastClosingTag()
+			if (substr($source, $position + 2 + $length, 1) === "\n")
+			{
+				$lastNewline[$run] = $position;
+			}
+
+			$position = strpos($source, '</', $position + 2);
+		}
+
+		ksort($last, \SORT_STRING);
+
+		// Numeric runs became integer keys, turn them back into strings
+		$runs  = array_map('strval', array_keys($last));
+		$count = \count($runs);
+		$tree  = array();
+
+		// Leaves at $count + $i, every inner node $i holds the maximum of its children 2 * $i and 2 * $i + 1
+		foreach (array_values($last) as $i => $lastPosition)
+		{
+			$tree[$count + $i] = $lastPosition;
+		}
+
+		for ($i = $count - 1; $i > 0; $i--)
+		{
+			$tree[$i] = max($tree[2 * $i], $tree[2 * $i + 1]);
+		}
+
+		return array('runs' => $runs, 'count' => $count, 'tree' => $tree, 'newline' => $lastNewline, 'found' => array());
+	}
+
+	/**
+	 * Find the position of the last closing tag for a tag name in the index of indexClosingTags().
+	 *
+	 * This is the position `strrpos($source, '</' . $tagName)` returns, or -1 if there is none.
+	 *
+	 * @param   array   $index    The index, passed by reference to remember the result
+	 * @param   string  $tagName  The tag name: letters and digits, optionally followed by one newline
+	 *
+	 * @return  integer  The position of the last closing tag, or -1 if there is none
+	 *
+	 * @since   1.4.10
+	 */
+	private function findLastClosingTag(array &$index, $tagName)
+	{
+		if (isset($index['found'][$tagName]))
+		{
+			return $index['found'][$tagName];
+		}
+
+		/*
+		 * The tag name check in cleanTags() lets a single newline through at the end, as `$` matches
+		 * before a final newline. Such a name is only followed by a newline where the run after "</"
+		 * is exactly the name without it.
+		 */
+		if (substr($tagName, -1) === "\n")
+		{
+			$run    = substr($tagName, 0, -1);
+			$result = isset($index['newline'][$run]) ? $index['newline'][$run] : -1;
+
+			$index['found'][$tagName] = $result;
+
+			return $result;
+		}
+
+		$runs   = $index['runs'];
+		$count  = $index['count'];
+		$length = \strlen($tagName);
+
+		// The first run which sorts at or after the tag name
+		$low  = 0;
+		$high = $count;
+
+		while ($low < $high)
+		{
+			$middle = ($low + $high) >> 1;
+
+			if (strcmp($runs[$middle], $tagName) < 0)
+			{
+				$low = $middle + 1;
+			}
+			else
+			{
+				$high = $middle;
+			}
+		}
+
+		$first = $low;
+
+		// The first run after that which does not start with the tag name
+		$high = $count;
+
+		while ($low < $high)
+		{
+			$middle = ($low + $high) >> 1;
+
+			if (strncmp($runs[$middle], $tagName, $length) === 0)
+			{
+				$low = $middle + 1;
+			}
+			else
+			{
+				$high = $middle;
+			}
+		}
+
+		// The maximum position in the leaves $first to $low - 1
+		$result = -1;
+		$left   = $first + $count;
+		$right  = $low + $count;
+
+		while ($left < $right)
+		{
+			if ($left & 1)
+			{
+				$result = max($result, $index['tree'][$left++]);
+			}
+
+			if ($right & 1)
+			{
+				$result = max($result, $index['tree'][--$right]);
+			}
+
+			$left  >>= 1;
+			$right >>= 1;
+		}
+
+		$index['found'][$tagName] = $result;
+
+		return $result;
+	}
+
+	/**
+	 * Find the first occurrence of a needle at or after an offset, remembering the result.
+	 *
+	 * The scans in cleanTags() only move forward, so a remembered occurrence at or after the requested
+	 * offset is still the first one. Without this, repeated scans for a needle which is not present
+	 * (like the '>' of a tag which is never closed) make cleanTags() quadratic in the length of its input.
+	 *
+	 * @param   string   $haystack  The string to search in
+	 * @param   string   $needle    The string to search for
+	 * @param   integer  $start     The offset to start searching at
+	 * @param   array    $cache     The cache holding the last search, passed by reference
+	 *
+	 * @return  integer|boolean  The position relative to `$start` or false if not found
+	 *
+	 * @since   1.4.10
+	 */
+	private function findCached($haystack, $needle, $start, array &$cache)
+	{
+		if (!isset($cache['from'])
+			|| $cache['from'] > $start
+			|| ($cache['pos'] !== false && $cache['pos'] < $start))
+		{
+			$position = $this->findFrom($haystack, $needle, $start);
+
+			$cache = array(
+				'from' => $start,
+				'pos'  => $position === false ? false : $position + $start,
+			);
+		}
+
+		return $cache['pos'] === false ? false : $cache['pos'] - $start;
+	}
+
+	/**
+	 * Find the first occurrence of a needle at or after an offset.
+	 *
+	 * This is `strpos(substr($haystack, $start), $needle)` without copying the haystack: the returned
+	 * position is relative to `$start`.
+	 *
+	 * @param   string   $haystack  The string to search in
+	 * @param   string   $needle    The string to search for
+	 * @param   integer  $start     The offset to start searching at
+	 *
+	 * @return  integer|boolean  The position relative to `$start` or false if not found
+	 *
+	 * @since   1.4.10
+	 */
+	private function findFrom($haystack, $needle, $start)
+	{
+		if ($start >= \strlen($haystack))
+		{
+			return false;
+		}
+
+		$position = strpos($haystack, $needle, $start);
+
+		return $position === false ? false : $position - $start;
 	}
 
 	/**
@@ -804,52 +1126,53 @@ class InputFilter
 	protected function escapeAttributeValues($source)
 	{
 		$alreadyFiltered = '';
-		$remainder       = $source;
 		$badChars        = array('<', '"', '>');
 		$escapedChars    = array('&lt;', '&quot;', '&gt;');
 
+		/*
+		 * As in cleanTags(), the source is walked with an offset. Cutting the processed part off the
+		 * remainder would copy the rest of the string for every attribute and make this method
+		 * quadratic in the length of its input. Positions below are relative to $offset.
+		 */
+		$sourceLength = \strlen($source);
+		$offset       = 0;
+
 		// Process each portion based on presence of =" and "<space>, "/>, or ">
 		// See if there are any more attributes to process
-		while (preg_match('#<[^>]*?=\s*?(\"|\')#s', $remainder, $matches, \PREG_OFFSET_CAPTURE))
+		while ($offset < $sourceLength
+			&& preg_match('#<[^>]*?=\s*?(\"|\')#s', $source, $matches, \PREG_OFFSET_CAPTURE, $offset))
 		{
-			$stringBeforeTag = substr($remainder, 0, $matches[0][1]);
-			$tagPosition     = strlen($stringBeforeTag);
-
 			// Get the character length before the attribute value
-			$nextBefore = $tagPosition + strlen($matches[0][0]);
+			$nextBefore = ($matches[0][1] - $offset) + \strlen($matches[0][0]);
 
 			// Figure out if we have a single or double quote and look for the matching closing quote
 			// Closing quote should be "/>, ">, "<space>, or " at the end of the string
 			$quote     = substr($matches[0][0], -1);
 			$pregMatch = ($quote == '"') ? '#(\"\s*/\s*>|\"\s*>|\"\s+|\"$)#' : "#(\'\s*/\s*>|\'\s*>|\'\s+|\'$)#";
 
-			// Get the portion after attribute value
-			$attributeValueRemainder = substr($remainder, $nextBefore);
-
-			if (preg_match($pregMatch, $attributeValueRemainder, $matches, \PREG_OFFSET_CAPTURE))
+			// Find the end of the attribute value
+			if (preg_match($pregMatch, $source, $matches, \PREG_OFFSET_CAPTURE, $offset + $nextBefore))
 			{
-				$stringBeforeQuote = substr($attributeValueRemainder, 0, $matches[0][1]);
-				$closeQuoteChars   = strlen($stringBeforeQuote);
-				$nextAfter         = $nextBefore + $matches[0][1];
+				$nextAfter = $matches[0][1] - $offset;
 			}
 			else
 			{
 				// No closing quote
-				$nextAfter = strlen($remainder);
+				$nextAfter = $sourceLength - $offset;
 			}
 
 			// Get the actual attribute value
-			$attributeValue = substr($remainder, $nextBefore, $nextAfter - $nextBefore);
+			$attributeValue = substr($source, $offset + $nextBefore, $nextAfter - $nextBefore);
 
 			// Escape bad chars
 			$attributeValue = str_replace($badChars, $escapedChars, $attributeValue);
 			$attributeValue = $this->stripCssExpressions($attributeValue);
-			$alreadyFiltered .= substr($remainder, 0, $nextBefore) . $attributeValue . $quote;
-			$remainder = substr($remainder, $nextAfter + 1);
+			$alreadyFiltered .= substr($source, $offset, $nextBefore) . $attributeValue . $quote;
+			$offset = min($sourceLength, $offset + $nextAfter + 1);
 		}
 
-		// At this point, we just have to return the $alreadyFiltered and the $remainder
-		return $alreadyFiltered . $remainder;
+		// At this point, we just have to return the $alreadyFiltered and the remainder
+		return $alreadyFiltered . substr($source, $offset);
 	}
 
 	/**

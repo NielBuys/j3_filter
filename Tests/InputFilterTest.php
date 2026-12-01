@@ -2123,4 +2123,208 @@ class InputFilterTest extends TestCase
 
 		$this->assertSame($expect, $filter->clean($data, 'html'));
 	}
+
+	/**
+	 * Data provider for malformed and nested tags, pinning the output of the tag cleaning.
+	 *
+	 * @return  array  The input, the expected output with `a` and `b` allowed, and with the default blacklist
+	 */
+	public static function tagCleaningCases()
+	{
+		return array(
+			'malformed tags'                  => array('a<b<c>', 'a', 'a<c />'),
+			'malformed tags before a tag'     => array('a<b<a x="1">', 'a<a x="1" />', 'a<a x="1" />'),
+			'nested tag open'                 => array('<a <b>', 'a <b />', 'a <b />'),
+			'double open'                     => array('x<<y>', 'x', 'x<y />'),
+			'double open and close'           => array('<<a>>', '<a />>', '<a />>'),
+			'nested open with content'        => array('<a<b>c</a>', 'a<b />c</a>', 'a<b />c</a>'),
+			'unterminated tag'                => array('<a x', 'a x', 'a x'),
+			'unterminated tag with attribute' => array('<a x="1"', 'a x="1"', 'a x="1"'),
+			'single tag'                      => array('<a x="1">', '<a x="1" />', '<a x="1" />'),
+			'closed and single tag'           => array('<b>x</b><b>', '<b>x</b><b />', '<b>x</b><b />'),
+			'closing tag of a longer name'    => array('<a>x</ab>', '<a />x', '<a>x</ab>'),
+			'closing tag of a shorter name'   => array('<ab>x</a>', 'x</a>', '<ab />x</a>'),
+			'tag name with a newline'         => array("<a\n>x</a\n>", 'x', "<a\n>x</a\n>"),
+			'tag name with a newline, closed' => array("<a\n>x</a>", 'x</a>', "<a\n />x</a>"),
+			'attributes of all kinds'         => array('<a x="1" y z/ w=2>', '<a x="1" />', '<a x="1" />'),
+			'quoted greater than'             => array('<a x="a b" y="c>d">t</a>', '<a x="a b" y="">d">t</a>', '<a x="a b" y="">d">t</a>'),
+			'attributes without values'       => array('<b a a a >', '<b />', '<b />'),
+			'only opens'                      => array('<<<', '', ''),
+			'slash after attribute'           => array('<a href="x"/>', '<a href="x" />', '<a href="x" />'),
+			'slash with spaces'               => array('<a / >', '<a />', '<a />'),
+		);
+	}
+
+	/**
+	 * Execute a test case for the tag cleaning of malformed and nested tags.
+	 *
+	 * @param   string  $data           The input
+	 * @param   string  $expectAllowed  The expected result with the tags a and b allowed
+	 * @param   string  $expectBlocked  The expected result with the default blacklist
+	 *
+	 * @return  void
+	 *
+	 * @dataProvider tagCleaningCases
+	 */
+	public function testCleanTags($data, $expectAllowed, $expectBlocked)
+	{
+		$allowed = new InputFilter(array('a', 'b'), array('href', 'x', 'y', 'z', 'w'));
+		$blocked = new InputFilter(array(), array(), 1, 1);
+
+		$this->assertSame($expectAllowed, $allowed->clean($data, 'html'), 'With the tags a and b allowed');
+		$this->assertSame($expectBlocked, $blocked->clean($data, 'html'), 'With the default blacklist');
+	}
+
+	/**
+	 * Payloads which made cleanTags() and escapeAttributeValues() quadratic in the length of the input.
+	 *
+	 * The complexity test compares the runtime for an input with the runtime for an input four times
+	 * as large. A linear implementation needs about four times as long, a quadratic one about sixteen
+	 * times, so the limit in between detects a regression independent of the speed of the machine.
+	 *
+	 * @return  array  The snippet to repeat, the filter type and whether to use the default blacklist
+	 */
+	public static function dosPayloads()
+	{
+		return array(
+			'unterminated tag opens (string)' => array('<a x', 'string', false),
+			'unterminated tag opens (html)'   => array('<a x', 'html', false),
+			'only tag opens'                  => array('<', 'string', false),
+			'malformed tags'                  => array('a<b<c>', 'html', false),
+			'malformed tags without close'    => array('a<b<a x="1">', 'html', false),
+			'nested tag opens'                => array('<a <b>', 'html', false),
+			'plain tags'                      => array('<a>', 'html', false),
+			'closing tags'                    => array('</a>', 'html', false),
+			'attributes without values'       => array('<a x x x x>', 'html', false),
+			'attributes with values'          => array('<a x="1" y z/ w=2>', 'html', false),
+			'quoted attribute values'         => array('<a x="1">', 'html', false),
+			'unterminated attribute values'   => array('<a x="1', 'html', false),
+			'blocked tags'                    => array('<script x', 'string', false),
+			'tags with the default blacklist' => array('<b x>', 'html', true),
+			'malformed tags, blacklist'       => array('a<b<c>', 'html', true),
+		);
+	}
+
+	/**
+	 * Filtering must take linear time in the length of the input.
+	 *
+	 * @param   string   $snippet    The snippet which is repeated
+	 * @param   string   $type       The filter type
+	 * @param   boolean  $blacklist  Whether to use the default blacklist instead of allowing a and b
+	 *
+	 * @return  void
+	 *
+	 * @dataProvider dosPayloads
+	 */
+	public function testFilteringScalesLinearly($snippet, $type, $blacklist)
+	{
+		$small = str_repeat($snippet, 20000);
+		$large = str_repeat($snippet, 80000);
+
+		$this->assertScalesLinearly($small, $large, $type, $blacklist);
+	}
+
+	/**
+	 * Filtering must take linear time for many different tag names, and for a single tag with many attributes.
+	 *
+	 * @return  void
+	 */
+	public function testFilteringScalesLinearlyForManyNamesAndAttributes()
+	{
+		$names = function ($count) {
+			$source = '';
+
+			for ($i = 0; $i < $count; $i++)
+			{
+				$source .= '<t' . $i . '>';
+			}
+
+			return $source;
+		};
+
+		// Each different tag name needs its own closing tag search
+		$this->assertScalesLinearly($names(10000), $names(40000), 'html', true);
+
+		// Malformed tags after many different tag names
+		$this->assertScalesLinearly(
+			$names(5000) . str_repeat('a<b<c>', 10000),
+			$names(20000) . str_repeat('a<b<c>', 40000),
+			'html',
+			true
+		);
+
+		// A single tag with many attributes
+		$this->assertScalesLinearly(
+			'<b ' . str_repeat('a ', 20000) . '>',
+			'<b ' . str_repeat('a ', 80000) . '>',
+			'string',
+			false
+		);
+	}
+
+	/**
+	 * A one megabyte payload of unterminated tag opens, as any request can send to a field filtered
+	 * as a string, must be filtered in well under a second.
+	 *
+	 * @return  void
+	 */
+	public function testLargeMalformedPayloadIsFilteredQuickly()
+	{
+		$filter = new InputFilter();
+		$start  = microtime(true);
+
+		$filter->clean(str_repeat('<a x', 256 * 1024), 'string');
+
+		$this->assertLessThan(2.0, microtime(true) - $start);
+	}
+
+	/**
+	 * Assert that filtering the large source takes no more than about four times as long as the small one.
+	 *
+	 * @param   string   $small      The small source
+	 * @param   string   $large      The source about four times as large
+	 * @param   string   $type       The filter type
+	 * @param   boolean  $blacklist  Whether to use the default blacklist instead of allowing a and b
+	 *
+	 * @return  void
+	 */
+	private function assertScalesLinearly($small, $large, $type, $blacklist)
+	{
+		$filter = $blacklist
+			? new InputFilter(array(), array(), 1, 1)
+			: new InputFilter(array('a', 'b'), array('href', 'x', 'y', 'z', 'w'));
+
+		// The fastest of a few runs, so a busy machine does not fail the test
+		$runtime = function ($source, $runs) use ($filter, $type) {
+			$fastest = INF;
+
+			for ($i = 0; $i < $runs; $i++)
+			{
+				$start = microtime(true);
+				$filter->clean($source, $type);
+				$fastest = min($fastest, microtime(true) - $start);
+			}
+
+			return $fastest;
+		};
+
+		// Guard against a division by (almost) zero on very fast machines
+		$smallRuntime = max($runtime($small, 3), 0.005);
+		$largeRuntime = $runtime($large, 2);
+
+		$factor = $largeRuntime / $smallRuntime;
+
+		$this->assertLessThan(
+			8.0,
+			$factor,
+			sprintf(
+				'Filtering %d KB took %.3fs and %d KB took %.3fs (factor %.1f): the filter is no longer linear in the length of its input.',
+				\strlen($small) / 1024,
+				$smallRuntime,
+				\strlen($large) / 1024,
+				$largeRuntime,
+				$factor
+			)
+		);
+	}
 }
