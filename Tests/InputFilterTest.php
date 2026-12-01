@@ -2299,6 +2299,7 @@ class InputFilterTest extends TestCase
 		$large = str_repeat($snippet, 80000);
 
 		$this->assertScalesLinearly($small, $large, $type, $blacklist);
+		$this->assertWorkScalesLinearly($small, $large, $type, $blacklist);
 	}
 
 	/**
@@ -2397,20 +2398,75 @@ class InputFilterTest extends TestCase
 	}
 
 	/**
-	 * Filtering must take linear time and memory for a tag with many unquoted attributes followed by a quote.
+	 * Tags with many attributes before a quote which is far away or never closed, which made the
+	 * attribute loop search for the quote again for every attribute.
+	 *
+	 * @return  array  A function building the source for a size in bytes, and whether to use the default blacklist
+	 */
+	public static function attributesBeforeAQuote()
+	{
+		$shapes = array(
+			'names, then two quotes'     => function ($n) { return '<a' . str_repeat(' x', $n / 2) . ' "">'; },
+			'names, then one quote'      => function ($n) { return '<a' . str_repeat(' x', $n / 2) . ' ">'; },
+			'unquoted values, one quote' => function ($n) { return '<a' . str_repeat(' x=y', $n / 4) . ' ">'; },
+			'values without names'       => function ($n) { return '<a' . str_repeat(' =a', $n / 3) . '">'; },
+			'equals and slashes'         => function ($n) { return '<a ' . str_repeat('x= / ', $n / 5) . '">'; },
+			'quote in the middle'        => function ($n) { return '<a' . str_repeat(' x', $n / 4) . ' "' . str_repeat(' x', $n / 4) . '">'; },
+		);
+
+		$cases = array();
+
+		foreach ($shapes as $name => $shape)
+		{
+			$cases[$name . ', blacklist'] = array($shape, true);
+			$cases[$name . ', a allowed'] = array($shape, false);
+		}
+
+		return $cases;
+	}
+
+	/**
+	 * Filtering must take linear time for a tag with many attributes before a quote.
+	 *
+	 * @param   callable  $shape      Builds the source for a size in bytes
+	 * @param   boolean   $blacklist  Whether to use the default blacklist instead of allowing a and b
+	 *
+	 * @return  void
+	 *
+	 * @dataProvider attributesBeforeAQuote
+	 */
+	public function testFilteringScalesLinearlyForAttributesBeforeAQuote($shape, $blacklist)
+	{
+		// The searches are fast enough that the runtime only shows the quadratic growth for large inputs
+		$this->assertWorkScalesLinearly($shape(25000), $shape(100000), 'html', $blacklist);
+	}
+
+	/**
+	 * The search for closing tags must need memory of about the size of the input, also for many closing tags.
 	 *
 	 * @return  void
 	 */
-	public function testFilteringScalesLinearlyForUnquotedAttributesBeforeAQuote()
+	public function testClosingTagSearchNeedsLittleMemory()
 	{
-		$attributes = function ($count) {
-			return '<a' . str_repeat(' x=y', $count) . ' "">';
-		};
-
-		foreach (array(array('string', false), array('html', true), array('html', false)) as $case)
+		if (!\function_exists('memory_reset_peak_usage'))
 		{
-			$this->assertScalesLinearly($attributes(20000), $attributes(80000), $case[0], $case[1]);
-			$this->assertMemoryScalesLinearly($attributes(20000), $attributes(80000), $case[0], $case[1]);
+			$this->markTestSkipped('memory_reset_peak_usage() needs PHP 8.2 or later');
+		}
+
+		$source = '<b>';
+
+		for ($i = 0; \strlen($source) < 1000000; $i++)
+		{
+			$source .= '</' . base_convert((string) $i, 10, 36);
+		}
+
+		foreach (array(new InputFilter(array(), array(), 1, 1), new InputFilter(array('b'))) as $filter)
+		{
+			memory_reset_peak_usage();
+			$before = memory_get_usage();
+			$filter->clean($source, 'html');
+
+			$this->assertLessThan(10 * \strlen($source), memory_get_peak_usage() - $before);
 		}
 	}
 
@@ -2479,7 +2535,10 @@ class InputFilterTest extends TestCase
 	}
 
 	/**
-	 * Assert that filtering the large source needs no more than about four times the memory of the small one.
+	 * Assert that filtering the large source scans no more than about four times the bytes of the small one.
+	 *
+	 * The bytes the string searches of InputFilter scan are counted in a copy of the class, so the check
+	 * does not depend on the speed of the machine.
 	 *
 	 * @param   string   $small      The small source
 	 * @param   string   $large      The source about four times as large
@@ -2488,41 +2547,73 @@ class InputFilterTest extends TestCase
 	 *
 	 * @return  void
 	 */
-	private function assertMemoryScalesLinearly($small, $large, $type, $blacklist)
+	private function assertWorkScalesLinearly($small, $large, $type, $blacklist)
 	{
-		if (!\function_exists('memory_reset_peak_usage'))
-		{
-			$this->markTestSkipped('memory_reset_peak_usage() needs PHP 8.2 or later');
-		}
+		$class = self::countingFilterClass();
 
-		$filter = $this->filterForScaling($blacklist);
+		$filter = $blacklist
+			? new $class(array(), array(), 1, 1)
+			: new $class(array('a', 'b'), array('href', 'x', 'y', 'z', 'w'));
 
-		$memory = function ($source) use ($filter, $type) {
-			memory_reset_peak_usage();
-			$before = memory_get_usage();
-			$filter->clean($source, $type);
+		self::$scannedBytes = 0;
+		$filter->clean($small, $type);
+		$smallWork = max(self::$scannedBytes, \strlen($small));
 
-			return memory_get_peak_usage() - $before;
-		};
-
-		// The memory for the sources themselves is already in use; guard against tiny numbers
-		$smallMemory = max($memory($small), 1024 * 1024);
-		$largeMemory = $memory($large);
-
-		$factor = $largeMemory / $smallMemory;
+		self::$scannedBytes = 0;
+		$filter->clean($large, $type);
+		$largeWork = self::$scannedBytes;
 
 		$this->assertLessThan(
 			8.0,
-			$factor,
+			$largeWork / $smallWork,
 			sprintf(
-				'Filtering %d KB needed %.1f MB and %d KB needed %.1f MB (factor %.1f): the memory use is no longer linear in the length of the input.',
+				'Filtering %d KB scanned %d bytes and %d KB scanned %d bytes: the filter is no longer linear in the length of its input.',
 				\strlen($small) / 1024,
-				$smallMemory / 1048576,
+				$smallWork,
 				\strlen($large) / 1024,
-				$largeMemory / 1048576,
-				$factor
+				$largeWork
 			)
 		);
+	}
+
+	/**
+	 * The bytes scanned by the string searches of the copy of InputFilter made by countingFilterClass().
+	 *
+	 * @var  integer
+	 */
+	public static $scannedBytes = 0;
+
+	/**
+	 * Make a copy of InputFilter in another namespace which counts the bytes its string searches scan.
+	 *
+	 * @return  string  The name of the class
+	 */
+	private static function countingFilterClass()
+	{
+		$class = __NAMESPACE__ . '\\Counting\\InputFilter';
+
+		if (!class_exists($class, false))
+		{
+			$reflection = new \ReflectionClass(InputFilter::class);
+			$code       = file_get_contents($reflection->getFileName());
+			$code       = str_replace('namespace Joomla\Filter;', 'namespace ' . __NAMESPACE__ . '\\Counting;', $code, $namespaces);
+			$code       = str_replace(
+				'$position = strpos($haystack, $needle, $start);',
+				'$position = strpos($haystack, $needle, $start); \\' . __CLASS__
+				. '::$scannedBytes += ($position === false ? \strlen($haystack) : $position) - $start;',
+				$code,
+				$searches
+			);
+
+			if ($namespaces !== 1 || $searches !== 1)
+			{
+				throw new \RuntimeException('The string search of InputFilter could not be counted');
+			}
+
+			eval('?>' . $code);
+		}
+
+		return $class;
 	}
 
 	/**

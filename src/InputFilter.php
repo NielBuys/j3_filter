@@ -559,12 +559,22 @@ class InputFilter
 			$attrSet       = array();
 			$currentSpace  = $this->findFrom($currentTag, ' ', 0);
 
-			// Caches for the forward scans of the attribute loop below, see the caches for the source above
-			$eqCache    = array();
-			$spaceCache = array();
-			$quoteCache = array();
-			$slashCache = array();
-			$pregCache  = null;
+			/*
+			 * Caches for the forward scans of the attribute loop below, see the caches for the source above.
+			 * Every call site has its own cache: the offsets of one site only move forward, but those of
+			 * different sites for the same character do not, and a shared cache would be searched again.
+			 */
+			$equalCache        = array();
+			$equalLeftCache    = array();
+			$spaceCache        = array();
+			$spaceAfterCache   = array();
+			$nextSpaceCache    = array();
+			$openQuoteCache    = array();
+			$closeQuoteCache   = array();
+			$matchQuoteCache   = array();
+			$quoteLeftCache    = array();
+			$slashCache        = array();
+			$pregCache         = null;
 
 			// Are we an open tag or a close tag?
 			if (substr($currentTag, 0, 1) === '/')
@@ -608,10 +618,10 @@ class InputFilter
 			{
 				$attr        = '';
 				$fromSpace   = $tagLeftOffset + $currentSpace + 1;
-				$nextEqual   = $this->findCached($currentTag, '=', $fromSpace, $eqCache);
+				$nextEqual   = $this->findCached($currentTag, '=', $fromSpace, $equalCache);
 				$nextSpace   = $this->findCached($currentTag, ' ', $fromSpace, $spaceCache);
-				$openQuotes  = $this->findCached($currentTag, '"', $fromSpace, $quoteCache);
-				$closeQuotes = (int) $this->findCached($currentTag, '"', $fromSpace + (int) $openQuotes + 1, $quoteCache)
+				$openQuotes  = $this->findCached($currentTag, '"', $fromSpace, $openQuoteCache);
+				$closeQuotes = (int) $this->findCached($currentTag, '"', $fromSpace + (int) $openQuotes + 1, $closeQuoteCache)
 					+ (int) $openQuotes + 1;
 
 				/*
@@ -639,12 +649,12 @@ class InputFilter
 					$startAttPosition = $pregCache['pos'] - $fromSpace;
 					$startAtt         = $pregCache['text'];
 					$closeQuotePos    = $this->findCached(
-						$currentTag, '"', $fromSpace + $startAttPosition + \strlen($startAtt), $quoteCache
+						$currentTag, '"', $fromSpace + $startAttPosition + \strlen($startAtt), $matchQuoteCache
 					);
 					$closeQuotes = (int) $closeQuotePos + $startAttPosition + \strlen($startAtt);
 					$nextEqual   = $startAttPosition + strpos($startAtt, '=');
 					$openQuotes  = $startAttPosition + strpos($startAtt, '"');
-					$nextSpace   = (int) $this->findCached($currentTag, ' ', $fromSpace + $closeQuotes, $spaceCache)
+					$nextSpace   = (int) $this->findCached($currentTag, ' ', $fromSpace + $closeQuotes, $spaceAfterCache)
 						+ $closeQuotes;
 				}
 
@@ -671,14 +681,14 @@ class InputFilter
 					}
 				}
 
-				if ($this->findCached($currentTag, '=', $fromSpace, $eqCache) !== false)
+				if ($this->findCached($currentTag, '=', $fromSpace, $equalLeftCache) !== false)
 				{
 					/*
 					 * If the attribute value is wrapped in quotes we need to grab the substring from the closing quote,
 					 * otherwise grab until the next space.
 					 */
 					if (($openQuotes !== false)
-						&& ($this->findCached($currentTag, '"', min($tagLength, $fromSpace + $openQuotes + 1), $quoteCache) !== false))
+						&& ($this->findCached($currentTag, '"', min($tagLength, $fromSpace + $openQuotes + 1), $quoteLeftCache) !== false))
 					{
 						$attr = substr($currentTag, $fromSpace, ($closeQuotes + 1));
 					}
@@ -707,7 +717,7 @@ class InputFilter
 
 				// Move search point and continue iteration
 				$tagLeftOffset = min($tagLength, $fromSpace + \strlen($attr));
-				$currentSpace  = $this->findCached($currentTag, ' ', $tagLeftOffset, $spaceCache);
+				$currentSpace  = $this->findCached($currentTag, ' ', $tagLeftOffset, $nextSpaceCache);
 			}
 
 			// Is our tag in the user input array?
@@ -740,7 +750,7 @@ class InputFilter
 					}
 
 					if (substr($source, $offset + 1, \strlen($needle)) !== $needle
-						&& $this->findLastClosingTag($closingTags, $tagName) > $offset)
+						&& $this->findLastClosingTag($closingTags, $source, $tagName) > $offset)
 					{
 						$preTag .= '>';
 					}
@@ -775,59 +785,85 @@ class InputFilter
 	/**
 	 * Build an index of the closing tags in a source for findLastClosingTag().
 	 *
-	 * For every "</" the run of letters and digits after it is recorded with the position of its
-	 * last occurrence. The distinct runs are sorted, so the runs starting with a tag name form a
-	 * consecutive range, and a max segment tree over the positions gives the last occurrence in a
-	 * range. This keeps the lookups cheap for any number of distinct tag names, where searching the
-	 * rest of the source for each name would be quadratic in the length of the input.
+	 * Only the tag names which start an opening tag in the source can be looked up, so only those are
+	 * indexed, each with the position of its last closing tag. A closing tag "</name..." counts for every
+	 * indexed name which its run of letters and digits starts with, as strpos() finds "</" . $name there.
+	 * This keeps the lookups cheap for any number of distinct tag names, where searching the rest of the
+	 * source for each name would be quadratic in the length of the input, and the memory needed is about
+	 * one entry per distinct tag name.
 	 *
 	 * @param   string  $source  The source to index
 	 *
-	 * @return  array  The index: the sorted runs, the segment tree and the lookups done so far
+	 * @return  array  The index: the last closing tag per name, per name followed by a newline, and the name lengths
 	 *
 	 * @since   1.4.10
 	 */
 	private function indexClosingTags($source)
 	{
-		$last        = array();
-		$lastNewline = array();
-		$position    = strpos($source, '</');
+		$characters = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789';
+		$names      = array();
+		$newline    = array();
+		$lengths    = array();
+		$position   = strpos($source, '<');
+
+		// The names of the opening tags, the run of letters and digits after a "<"
+		while ($position !== false)
+		{
+			$length = strspn($source, $characters, $position + 1);
+
+			if ($length > 0)
+			{
+				$name             = substr($source, $position + 1, $length);
+				$names[$name]     = -1;
+				$lengths[$length] = $length;
+
+				// A tag name may end with a newline, see findLastClosingTag()
+				if (substr($source, $position + 1 + $length, 1) === "\n")
+				{
+					$newline[$name] = -1;
+				}
+			}
+
+			$position = strpos($source, '<', $position + 1 + $length);
+		}
+
+		sort($lengths);
+
+		$position = strpos($source, '</');
 
 		while ($position !== false)
 		{
-			$length = strspn($source, 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789', $position + 2);
-			$run    = (string) substr($source, $position + 2, $length);
+			$length = strspn($source, $characters, $position + 2);
 
-			$last[$run] = $position;
-
-			// A tag name may end with a newline, see findLastClosingTag()
-			if (substr($source, $position + 2 + $length, 1) === "\n")
+			foreach ($lengths as $nameLength)
 			{
-				$lastNewline[$run] = $position;
+				if ($nameLength > $length)
+				{
+					break;
+				}
+
+				$prefix = substr($source, $position + 2, $nameLength);
+
+				if (isset($names[$prefix]))
+				{
+					$names[$prefix] = $position;
+				}
+			}
+
+			if ($length > 0 && substr($source, $position + 2 + $length, 1) === "\n")
+			{
+				$run = substr($source, $position + 2, $length);
+
+				if (isset($newline[$run]))
+				{
+					$newline[$run] = $position;
+				}
 			}
 
 			$position = strpos($source, '</', $position + 2);
 		}
 
-		ksort($last, \SORT_STRING);
-
-		// Numeric runs became integer keys, turn them back into strings
-		$runs  = array_map('strval', array_keys($last));
-		$count = \count($runs);
-		$tree  = array();
-
-		// Leaves at $count + $i, every inner node $i holds the maximum of its children 2 * $i and 2 * $i + 1
-		foreach (array_values($last) as $i => $lastPosition)
-		{
-			$tree[$count + $i] = $lastPosition;
-		}
-
-		for ($i = $count - 1; $i > 0; $i--)
-		{
-			$tree[$i] = max($tree[2 * $i], $tree[2 * $i + 1]);
-		}
-
-		return array('runs' => $runs, 'count' => $count, 'tree' => $tree, 'newline' => $lastNewline, 'found' => array());
+		return array('names' => $names, 'newline' => $newline);
 	}
 
 	/**
@@ -835,20 +871,16 @@ class InputFilter
 	 *
 	 * This is the position `strrpos($source, '</' . $tagName)` returns, or -1 if there is none.
 	 *
-	 * @param   array   $index    The index, passed by reference to remember the result
+	 * @param   array   $index    The index
+	 * @param   string  $source   The source the index was built for, used for a name it does not know
 	 * @param   string  $tagName  The tag name: letters and digits, optionally followed by one newline
 	 *
 	 * @return  integer  The position of the last closing tag, or -1 if there is none
 	 *
 	 * @since   1.4.10
 	 */
-	private function findLastClosingTag(array &$index, $tagName)
+	private function findLastClosingTag(array $index, $source, $tagName)
 	{
-		if (isset($index['found'][$tagName]))
-		{
-			return $index['found'][$tagName];
-		}
-
 		/*
 		 * The tag name check in cleanTags() lets a single newline through at the end, as `$` matches
 		 * before a final newline. Such a name is only followed by a newline where the run after "</"
@@ -856,87 +888,32 @@ class InputFilter
 		 */
 		if (substr($tagName, -1) === "\n")
 		{
-			$run    = substr($tagName, 0, -1);
-			$result = isset($index['newline'][$run]) ? $index['newline'][$run] : -1;
+			$run = substr($tagName, 0, -1);
 
-			$index['found'][$tagName] = $result;
-
-			return $result;
+			if (isset($index['newline'][$run]))
+			{
+				return $index['newline'][$run];
+			}
 		}
-
-		$runs   = $index['runs'];
-		$count  = $index['count'];
-		$length = \strlen($tagName);
-
-		// The first run which sorts at or after the tag name
-		$low  = 0;
-		$high = $count;
-
-		while ($low < $high)
+		elseif (isset($index['names'][$tagName]))
 		{
-			$middle = ($low + $high) >> 1;
-
-			if (strcmp($runs[$middle], $tagName) < 0)
-			{
-				$low = $middle + 1;
-			}
-			else
-			{
-				$high = $middle;
-			}
+			return $index['names'][$tagName];
 		}
 
-		$first = $low;
+		// Not an opening tag name of the indexed source, which cleanTags() does not ask for
+		$position = strrpos($source, '</' . $tagName);
 
-		// The first run after that which does not start with the tag name
-		$high = $count;
-
-		while ($low < $high)
-		{
-			$middle = ($low + $high) >> 1;
-
-			if (strncmp($runs[$middle], $tagName, $length) === 0)
-			{
-				$low = $middle + 1;
-			}
-			else
-			{
-				$high = $middle;
-			}
-		}
-
-		// The maximum position in the leaves $first to $low - 1
-		$result = -1;
-		$left   = $first + $count;
-		$right  = $low + $count;
-
-		while ($left < $right)
-		{
-			if ($left & 1)
-			{
-				$result = max($result, $index['tree'][$left++]);
-			}
-
-			if ($right & 1)
-			{
-				$result = max($result, $index['tree'][--$right]);
-			}
-
-			$left  >>= 1;
-			$right >>= 1;
-		}
-
-		$index['found'][$tagName] = $result;
-
-		return $result;
+		return $position === false ? -1 : $position;
 	}
 
 	/**
 	 * Find the first occurrence of a needle at or after an offset, remembering the result.
 	 *
-	 * The scans in cleanTags() only move forward, so a remembered occurrence at or after the requested
-	 * offset is still the first one. Without this, repeated scans for a needle which is not present
-	 * (like the '>' of a tag which is never closed) make cleanTags() quadratic in the length of its input.
+	 * A remembered occurrence at or after the requested offset is still the first one, as long as the
+	 * haystack did not change in between; otherwise the haystack is searched again. Each call site in
+	 * cleanTags() has its own cache and its offsets only move forward, so a search for a needle which
+	 * is not present (like the '>' of a tag which is never closed) scans the haystack only once instead
+	 * of on every call, which would make cleanTags() quadratic in the length of its input.
 	 *
 	 * @param   string   $haystack  The string to search in
 	 * @param   string   $needle    The string to search for
@@ -1186,7 +1163,11 @@ class InputFilter
 					continue;
 				}
 
-				// An attribute without a name is read back differently, see above
+				/*
+				 * An attribute without a name is read back differently, see above, so what happens to its
+				 * value is not known. This is defensive: no input found by the tests needs it, as such an
+				 * attribute is read back as something removed within a pass.
+				 */
 				$laterOnlyLoseQuotes = $laterOnlyLoseQuotes && $names[$index] !== '' && $this->onlyLosesQuotes($values[$index]);
 			}
 
