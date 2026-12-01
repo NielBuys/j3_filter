@@ -2357,6 +2357,46 @@ class InputFilterTest extends TestCase
 	}
 
 	/**
+	 * Input that still changes after 20 cleaning passes has all its tags removed.
+	 *
+	 * @return  void
+	 */
+	public function testCleanStopsAfterTwentyPasses()
+	{
+		$filter = new InputFilter(array('a', 'b'), array('x', 'y'));
+
+		// Each pass removes one "&#", so these need 20 and 21 passes
+		$this->assertSame('<a x="">t</a>', $filter->clean('<a x="' . str_repeat('&', 19) . str_repeat('#', 19) . '">t</a>', 'html'));
+		$this->assertSame('t', $filter->clean('<a x="' . str_repeat('&', 20) . str_repeat('#', 20) . '">t</a>', 'html'));
+
+		// Each pass removes one "&tab;"
+		$this->assertSame(
+			'a  b',
+			$filter->clean('<b>a</b> <a x="' . str_repeat('&ta', 30) . str_repeat('b;', 30) . '"> < b', 'html')
+		);
+	}
+
+	/**
+	 * Filtering must take linear time for attribute values which lose one layer per cleaning pass.
+	 *
+	 * @return  void
+	 */
+	public function testFilteringScalesLinearlyForLayeredValues()
+	{
+		$numeric = function ($count) {
+			return '<a x="' . str_repeat('&', $count) . str_repeat('#', $count) . '">';
+		};
+
+		$named = function ($count) {
+			return '<a x="' . str_repeat('&ta', $count) . str_repeat('b;', $count) . '">';
+		};
+
+		$this->assertScalesLinearly($numeric(10000), $numeric(40000), 'html', true);
+		$this->assertScalesLinearly($named(5000), $named(20000), 'html', true);
+		$this->assertScalesLinearly($numeric(10000), $numeric(40000), 'string', false);
+	}
+
+	/**
 	 * Filtering must take linear time and memory for a tag with many unquoted attributes followed by a quote.
 	 *
 	 * @return  void

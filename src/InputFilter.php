@@ -89,6 +89,14 @@ class InputFilter
 	const ONLY_BLOCK_DEFINED_ATTRIBUTES = 1;
 
 	/**
+	 * The maximum number of tag cleaning passes, see remove().
+	 *
+	 * @var    integer
+	 * @since  1.4.10
+	 */
+	private const MAX_CLEAN_PASSES = 20;
+
+	/**
 	 * A container for InputFilter instances.
 	 *
 	 * @var    InputFilter[]
@@ -393,13 +401,26 @@ class InputFilter
 	 */
 	protected function remove($source)
 	{
-		// Iteration provides nested tag protection
+		/*
+		 * Iteration provides nested tag protection. Some input loses only one layer per pass, for example
+		 * an attribute value of many "&" followed by many "#", which makes the passes quadratic in the
+		 * length of the input. So the passes are capped: input which still changes after the last pass
+		 * has all its tags removed, and any "<" left is escaped, so no tag and no attribute is kept.
+		 */
+		$passes = 0;
+
 		do
 		{
 			$temp   = $source;
 			$source = $this->cleanTags($source);
+			$passes++;
 		}
-		while ($temp !== $source);
+		while ($temp !== $source && $passes < self::MAX_CLEAN_PASSES);
+
+		if ($temp !== $source)
+		{
+			$source = str_replace('<', '&lt;', strip_tags($source));
+		}
 
 		return $source;
 	}
