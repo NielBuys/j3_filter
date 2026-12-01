@@ -789,12 +789,16 @@ class InputFilter
 	 * indexed, each with the position of its last closing tag. A closing tag "</name..." counts for every
 	 * indexed name which its run of letters and digits starts with, as strpos() finds "</" . $name there.
 	 * This keeps the lookups cheap for any number of distinct tag names, where searching the rest of the
-	 * source for each name would be quadratic in the length of the input, and the memory needed is about
-	 * one entry per distinct tag name.
+	 * source for each name would be quadratic in the length of the input.
+	 *
+	 * A name can only have a closing tag if a closing tag starts with the same one or two characters, so
+	 * only such names are indexed. The memory needed is about one entry per distinct tag name which
+	 * starts like a closing tag, and none if the source has no closing tag.
 	 *
 	 * @param   string  $source  The source to index
 	 *
-	 * @return  array  The index: the last closing tag per name, per name followed by a newline, and the name lengths
+	 * @return  array  The index: the last closing tag per name and per name followed by a newline, and the
+	 *                 first one and two characters of the closing tags
 	 *
 	 * @since   1.4.10
 	 */
@@ -804,14 +808,30 @@ class InputFilter
 		$names      = array();
 		$newline    = array();
 		$lengths    = array();
-		$position   = strpos($source, '<');
+		$starts     = array();
+		$position   = strpos($source, '</');
 
-		// The names of the opening tags, the run of letters and digits after a "<"
+		// How the closing tags start: their first one and two characters
+		while ($position !== false)
+		{
+			$length = min(2, strspn($source, $characters, $position + 2));
+
+			for ($i = 1; $i <= $length; $i++)
+			{
+				$starts[substr($source, $position + 2, $i)] = true;
+			}
+
+			$position = strpos($source, '</', $position + 2);
+		}
+
+		$position = $starts ? strpos($source, '<') : false;
+
+		// The names of the opening tags, the run of letters and digits after a "<", which start like a closing tag
 		while ($position !== false)
 		{
 			$length = strspn($source, $characters, $position + 1);
 
-			if ($length > 0)
+			if ($length > 0 && isset($starts[substr($source, $position + 1, min(2, $length))]))
 			{
 				$name             = substr($source, $position + 1, $length);
 				$names[$name]     = -1;
@@ -829,7 +849,7 @@ class InputFilter
 
 		sort($lengths);
 
-		$position = strpos($source, '</');
+		$position = $names ? strpos($source, '</') : false;
 
 		while ($position !== false)
 		{
@@ -863,7 +883,7 @@ class InputFilter
 			$position = strpos($source, '</', $position + 2);
 		}
 
-		return array('names' => $names, 'newline' => $newline);
+		return array('names' => $names, 'newline' => $newline, 'starts' => $starts);
 	}
 
 	/**
@@ -898,6 +918,16 @@ class InputFilter
 		elseif (isset($index['names'][$tagName]))
 		{
 			return $index['names'][$tagName];
+		}
+		else
+		{
+			$run = $tagName;
+		}
+
+		// No closing tag starts like the name, which is why it was not indexed
+		if (!isset($index['starts'][substr($run, 0, 2)]))
+		{
+			return -1;
 		}
 
 		// Not an opening tag name of the indexed source, which cleanTags() does not ask for

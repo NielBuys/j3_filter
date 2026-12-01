@@ -2442,6 +2442,48 @@ class InputFilterTest extends TestCase
 	}
 
 	/**
+	 * Many different opening tag names must need little memory: a filter which keeps no tag never looks
+	 * for closing tags, and names which no closing tag starts like are not indexed.
+	 *
+	 * @return  void
+	 */
+	public function testOpeningTagNamesNeedLittleMemory()
+	{
+		if (!\function_exists('memory_reset_peak_usage'))
+		{
+			$this->markTestSkipped('memory_reset_peak_usage() needs PHP 8.2 or later');
+		}
+
+		$names = function ($size) {
+			$source = '';
+
+			for ($i = 0; \strlen($source) < $size; $i++)
+			{
+				$source .= '<t' . base_convert((string) $i, 10, 36) . '>';
+			}
+
+			return $source;
+		};
+
+		$cases = array(
+			'string, no tags kept' => array(new InputFilter(), $names(6000000), 'string'),
+			'html, a allowed'      => array(new InputFilter(array('a')), $names(6000000), 'html'),
+			'html, blacklist'      => array(new InputFilter(array(), array(), 1, 1), $names(1000000), 'html'),
+		);
+
+		foreach ($cases as $name => $case)
+		{
+			list($filter, $source, $type) = $case;
+
+			memory_reset_peak_usage();
+			$before = memory_get_usage();
+			$filter->clean($source, $type);
+
+			$this->assertLessThan(4 * \strlen($source), memory_get_peak_usage() - $before, $name);
+		}
+	}
+
+	/**
 	 * The search for closing tags must need memory of about the size of the input, also for many closing tags.
 	 *
 	 * @return  void
